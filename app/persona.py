@@ -15,6 +15,12 @@ OPTIONS = {
     "job_examples": ["대학원생", "바리스타", "개발자", "상담사", "요리사", "사서"],
 }
 
+# 반말, 존댓말은 이름만으로 모델이 따라 하지만, 사투리는 어미와 단어 예시가 있어야 말투가 살아난다.
+SPEECH_GUIDE = {
+    "부산 사투리": "문장 끝을 '~나?', '~노?', '~데이', '~아이가', '~카이', '~예'처럼 쓰고, "
+                 "'마', '억수로', '단디', '와 이리', '쪼매' 같은 말을 자연스럽게 섞는다. 표준어 어미로 끝내지 않는다.",
+}
+
 LIMITS = {"name": 20, "job": 30, "memo": 300, "tag": 20, "tags": 6, "traits": 3}
 
 DEFAULT_CHARACTER = {
@@ -66,6 +72,8 @@ def build_persona(c):
         f"성격: {', '.join(c['traits']) or '정하지 않음'}",
         f"말투: {c['speech']}로 말한다. 이모지는 {c['emoji']}.",
     ]
+    if c["speech"] in SPEECH_GUIDE:
+        lines.append(f"말투 예시: {SPEECH_GUIDE[c['speech']]}")
     if c["interests"]:
         lines.append(f"관심사: {', '.join(c['interests'])}")
     if c["avoid"]:

@@ -55,4 +55,7 @@ def test_new_speech_option_is_offered_and_used_in_persona():
     assert "부산 사투리" in OPTIONS["speech"]
     c = clean_character({"speech": "부산 사투리"})
     assert c["speech"] == "부산 사투리"
-    assert "말투: 부산 사투리로 말한다" in build_persona(c)
+    persona = build_persona(c)
+    assert "말투: 부산 사투리로 말한다" in persona
+    assert "억수로" in persona  # 사투리는 어미와 단어 예시가 있어야 모델이 따라 한다
+    assert "억수로" not in build_persona(clean_character({"speech": "반말"}))
