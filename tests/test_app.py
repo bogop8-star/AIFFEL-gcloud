@@ -48,3 +48,11 @@ def test_due_reminder_is_delivered_only_once():
 def test_ocr_is_off_by_default():
     r = client.post("/api/ocr", files={"photo": ("a.png", b"x", "image/png")})
     assert r.status_code == 404
+
+
+def test_new_speech_option_is_offered_and_used_in_persona():
+    from app.persona import OPTIONS, build_persona, clean_character
+    assert "부산 사투리" in OPTIONS["speech"]
+    c = clean_character({"speech": "부산 사투리"})
+    assert c["speech"] == "부산 사투리"
+    assert "말투: 부산 사투리로 말한다" in build_persona(c)
