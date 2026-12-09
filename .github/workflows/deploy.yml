@@ -44,5 +44,28 @@ jobs:
             ENV=${{ vars.ENV }}
           flags: --service-account=${{ vars.RUNTIME_SA }} --build-service-account=projects/${{ vars.GCP_PROJECT_ID }}/serviceAccounts/${{ vars.BUILD_SA }} --clear-base-image --startup-probe=httpGet.path=/health,periodSeconds=5,failureThreshold=12,timeoutSeconds=2
 
+      - id: smoke
+        name: 스모크 테스트 (green 태그 URL)
+        env:
+          SERVICE_URL: ${{ steps.deploy.outputs.url }}
+          EXPECTED_COMMIT: ${{ github.sha }}
+        run: |
+          base="${SERVICE_URL%/}"
+          tag_url="https://green---${base#https://}"
+          echo "확인할 주소: $tag_url (기대 커밋 $EXPECTED_COMMIT)"
+          for i in $(seq 1 12); do
+            health=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$tag_url/health" || true)
+            commit=$(curl -s --max-time 5 "$tag_url/version" | jq -r '.commit // empty' 2>/dev/null || true)
+            echo "[$i/12] /health=$health, /version commit=${commit:-없음}"
+            if [ "$health" = "200" ] && [ "$commit" = "$EXPECTED_COMMIT" ]; then
+              echo "스모크 테스트 통과"
+              echo "tag_url=$tag_url" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::스모크 테스트 실패: $tag_url 이 12번 안에 정상 응답하지 않았습니다. 전환하지 않습니다."
+          exit 1
+
       - name: 배포 주소
         run: echo "배포된 주소 ${{ steps.deploy.outputs.url }}"
