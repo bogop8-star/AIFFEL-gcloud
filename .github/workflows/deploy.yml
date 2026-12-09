@@ -50,8 +50,10 @@ jobs:
           SERVICE_URL: ${{ steps.deploy.outputs.url }}
           EXPECTED_COMMIT: ${{ github.sha }}
         run: |
-          base="${SERVICE_URL%/}"
-          tag_url="https://green---${base#https://}"
+          host="${SERVICE_URL%/}"
+          host="${host#https://}"
+          host="${host#green---}"
+          tag_url="https://green---$host"
           echo "확인할 주소: $tag_url (기대 커밋 $EXPECTED_COMMIT)"
           for i in $(seq 1 12); do
             health=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$tag_url/health" || true)
