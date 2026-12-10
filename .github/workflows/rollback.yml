@@ -1,0 +1,78 @@
+# production(friend-agent) 의 트래픽 100% 를 지정한 이전 리비전으로 되돌린다. Actions 탭의 Run workflow 버튼으로만 실행한다.
+# 되돌아갈 리비전 이름은 deploy 실행 로그의 "전환 전 트래픽" 줄이나 콘솔 리비전 탭에서 찾는다.
+# 옮기기 전에 그 리비전에 rollback 태그를 붙여 /health 를 확인한다. Cloud Run 은 롤백할 때 준비 상태를 확인하지 않기 때문이다.
+name: rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: "되돌아갈 리비전 이름 (예: friend-agent-00023-rij)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      SERVICE: ${{ vars.SERVICE }}
+      PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      REVISION: ${{ inputs.revision }}
+    steps:
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.DEPLOY_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+
+      - name: 되돌아갈 리비전 확인
+        run: |
+          set -euo pipefail
+          owner=$(gcloud run revisions describe "$REVISION" --region us-central1 --project "$PROJECT" --format='value(metadata.labels."serving.knative.dev/service")')
+          if [ "$owner" != "$SERVICE" ]; then
+            echo "::error::$REVISION 은 $SERVICE 의 리비전이 아닙니다."
+            exit 1
+          fi
+          echo "지금 트래픽:"
+          gcloud run services describe "$SERVICE" --region us-central1 --project "$PROJECT" --format=json \
+            | jq -r '.status.traffic[] | select((.percent // 0) > 0) | "  \(.revisionName)=\(.percent)"'
+
+      - name: 옮기기 전 /health 확인 (rollback 태그 URL)
+        run: |
+          set -euo pipefail
+          gcloud run services update-traffic "$SERVICE" --region us-central1 --project "$PROJECT" --update-tags "rollback=$REVISION"
+          host=$(gcloud run services describe "$SERVICE" --region us-central1 --project "$PROJECT" --format='value(status.url)')
+          host="${host#https://}"
+          tag_url="https://rollback---$host"
+          echo "확인할 주소: $tag_url"
+          for i in $(seq 1 12); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$tag_url/health" || true)
+            echo "[$i/12] /health=$code"
+            if [ "$code" = "200" ]; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::$REVISION 이 /health 에 정상 응답하지 않아 롤백하지 않습니다."
+          exit 1
+
+      - name: 트래픽 100% 옮기기
+        run: |
+          set -euo pipefail
+          gcloud run services update-traffic "$SERVICE" --region us-central1 --project "$PROJECT" --to-revisions "$REVISION=100"
+          gcloud run services update-traffic "$SERVICE" --region us-central1 --project "$PROJECT" --remove-tags rollback
+
+      - name: 롤백 결과
+        run: |
+          set -euo pipefail
+          url=$(gcloud run services describe "$SERVICE" --region us-central1 --project "$PROJECT" --format='value(status.url)')
+          echo "서비스 주소 /version:"
+          curl -s --max-time 10 "$url/version"
+          echo
+          echo "새 버전으로 다시 돌아가려면 같은 버튼에 새 리비전 이름을 넣는다. 다음 정상 배포는 0% 배포 후 전환되므로 그대로 진행해도 된다."
