@@ -84,8 +84,6 @@ def health():
 
 @app.get("/version")
 def version():
-    # 스테이지 6 시험용: 일부러 망가뜨린 버전. 스모크 테스트가 전환을 막는지 확인한 뒤 Revert 한다.
-    raise HTTPException(500, "일부러 망가뜨린 버전 (스모크 테스트 시험용)")
     return {"commit": settings.commit, "revision": settings.revision, "env": settings.env,
             "llm": settings.provider, "model": settings.model, "storage": settings.storage, "auth": settings.auth,
             "banner": os.environ.get("BANNER", "")}
