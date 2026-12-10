@@ -145,6 +145,8 @@ gcloud run deploy friend-agent --source . --region us-central1 --allow-unauthent
 
 에이전트 서비스는 `LLM_API_KEY` 가 없으면 시작하지 않으므로, 키를 넣기 전 첫 배포는 실패합니다. 키를 넣는 방법과 Secret Manager 연결은 교안을 따라 진행합니다.
 
+자동 배포(`.github/workflows/deploy.yml`)는 블루그린으로 동작합니다. 새 리비전을 트래픽 0%와 `green` 태그로 올리고, 태그 URL로 스모크 테스트(`/health`, `/version` 커밋)를 통과하면 100%로 전환한 뒤 최신 리비전을 따라가게 둡니다.
+
 ## 단계별로 켜는 기능
 
 처음 배포할 때는 서버 메모리에 저장하고 로그인이 없습니다. 아래 기능은 해당 주제를 배우는 날 켭니다.
