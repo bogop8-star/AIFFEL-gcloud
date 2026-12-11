@@ -40,12 +40,12 @@ def system_prompt(character, now, location, memories, summary, tool_lines=(), cl
 
 
 def run_turn(message, uid, llm, store, show_panel):
-    with tracing.observation("chat-turn", input={"message": message}) as turn:
-        reply = yield from _run_turn(message, uid, llm, store, show_panel)
+    with tracing.trace("chat-turn", uid, input={"message": message}) as turn:
+        reply = yield from _run_turn(message, uid, llm, store, show_panel, turn)
         turn.update(output={"reply": reply})
 
 
-def _run_turn(message, uid, llm, store, show_panel):
+def _run_turn(message, uid, llm, store, show_panel, turn):
     """한 턴을 처리하고, 사용자에게 보낸 답을 돌려준다(트레이스 출력용)."""
     settings = store.get_settings(uid)
     character = store.get_character(uid) or DEFAULT_CHARACTER
@@ -59,6 +59,7 @@ def _run_turn(message, uid, llm, store, show_panel):
         crisis = is_crisis(message)
         step.update(output={"crisis": crisis})
     if crisis:
+        turn.annotate(tags=["safety"], metadata={"safety": True})
         guards = ["위기 표현이 있어 캐릭터 설정과 상관없이 정해진 안전 응답을 보냈습니다."]
         if show_panel:
             yield {"type": "turn", "tools": [], "confidence": None, "reason": "", "decided_by": "rule",
@@ -71,6 +72,9 @@ def _run_turn(message, uid, llm, store, show_panel):
 
     # ② 도구 선택
     choice = choose(message, history, now, settings["location"], llm)
+    turn.annotate(tags=[t["name"] for t in choice.tools],
+                  metadata={"tools": ",".join(t["name"] for t in choice.tools) or "none",
+                            "confidence": round(choice.confidence, 2), "safety": False})
     if show_panel:
         yield {"type": "turn", "tools": [{"name": t["name"], "label": TOOLS[t["name"]]["label"], "args": t["args"]}
                                          for t in choice.tools],
@@ -139,7 +143,7 @@ def greet(uid, llm, store):
         guide.append("처음 만난 사이다. 이름을 넣어 짧게 자기소개를 한다.")
     system += "\n\n[먼저 말 걸기]\n" + " ".join(guide)
     messages = [{"role": "system", "content": system}, {"role": "user", "content": "(앱을 열었다. 먼저 말을 걸어 줘)"}]
-    with tracing.observation("greeting", as_type="generation", model=llm.model, input=messages,
+    with tracing.trace("greeting", uid, as_type="generation", model=llm.model, input=messages,
                              metadata={"reminders": len(due), "first_meeting": not last}) as step:
         text = llm.complete_text(messages)
         step.update(output=text)
