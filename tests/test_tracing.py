@@ -74,3 +74,22 @@ def test_turn_records_planned_observations_with_masked_input(monkeypatch):
     reply = fake.observations[4]["updates"]
     assert "completion_start_time" in reply[0]
     assert fake.flushed == 1
+
+
+def test_trace_attributes_use_user_id_korean_date_env_and_revision(monkeypatch):
+    from datetime import datetime, timezone
+
+    monkeypatch.setenv("ENV", "staging")
+    monkeypatch.setenv("K_REVISION", "friend-agent-staging-00052-abc")
+    monkeypatch.setenv("COMMIT_SHA", "abc123")
+    # UTC 12월 11일 16시 = 한국 12월 12일 새벽 1시 → 세션 날짜는 한국 기준
+    attrs = tracing.trace_attributes("user-1", datetime(2026, 12, 11, 16, 0, tzinfo=timezone.utc))
+    assert attrs == {"user_id": "user-1", "session_id": "user-1-2026-12-12", "environment": "staging",
+                     "version": "friend-agent-staging-00052-abc", "metadata": {"commit": "abc123"}}
+
+
+def test_version_is_local_without_revision(monkeypatch):
+    monkeypatch.delenv("K_REVISION", raising=False)
+    monkeypatch.setenv("ENV", "local")
+    attrs = tracing.trace_attributes("user-1")
+    assert attrs["version"] == "local" and attrs["environment"] == "local"
