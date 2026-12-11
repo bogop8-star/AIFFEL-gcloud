@@ -9,7 +9,7 @@ from datetime import date, timedelta
 
 import httpx
 
-from app import when
+from app import tracing, when
 from app.logs import log
 
 TIMEOUT = 3.0  # 외부 API 한 번에 기다리는 최대 시간(초)
@@ -239,6 +239,14 @@ TOOLS = {
 
 
 def run_tool(name, args, ctx):
+    with tracing.observation(f"tool:{name}", input=args) as step:
+        result = _run_tool(name, args, ctx)
+        step.update(output={"ok": result.ok, "summary": result.summary, "data": result.data},
+                    metadata={"ok": result.ok}, level="DEFAULT" if result.ok else "WARNING")
+    return result
+
+
+def _run_tool(name, args, ctx):
     try:
         return TOOLS[name]["run"](args, ctx)
     except httpx.HTTPError as error:
