@@ -1,4 +1,4 @@
-fastapi>=0.115
+fastapi>=0.165
 uvicorn>=0.30
 openai>=1.60
 anthropic>=1.15
@@ -7,3 +7,4 @@ tzdata>=2024.1
 python-multipart>=0.0.9
 pytesseract>=0.3.10
 pillow>=10.4
+langfuse==5.3.0

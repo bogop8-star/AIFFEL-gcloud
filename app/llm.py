@@ -3,10 +3,25 @@
 OpenAI와 Gemini는 같은 OpenAI SDK로 부르고, 주소(base_url)와 모델 이름만 다르다.
 Claude는 Anthropic SDK로 따로 부른다. 앱 안에서 쓰는 메시지 형식은 OpenAI 형식이라서, ClaudeLLM이 Claude 형식으로 바꿔 보낸다.
 fake 는 키 없이 화면과 흐름을 확인하거나 테스트할 때 쓰는 가짜 응답이다.
+
+세 클래스 모두 호출을 마치면 tracing.record_llm 으로 모델 이름과 입력, 출력 토큰 수를 같은 방식으로 남긴다.
+그래서 제공사를 바꿔도 Langfuse 기록이 빠지지 않는다(가짜 LLM은 모델 이름 fake, 토큰 없음).
 """
 import json
 import re
 import time
+
+from app import tracing
+
+
+def _openai_usage(model, usage):
+    tracing.record_llm(model, getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None))
+
+
+def _claude_usage(response):
+    usage = getattr(response, "usage", None)
+    tracing.record_llm(getattr(response, "model", None) or "claude",
+                       getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None))
 
 
 class OpenAICompatibleLLM:
@@ -25,18 +40,26 @@ class OpenAICompatibleLLM:
             messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
             response_format={"type": "json_object"},
         )
+        _openai_usage(response.model or self.model, response.usage)
         return json.loads(response.choices[0].message.content)
 
     def complete_text(self, messages):
         response = self.client.chat.completions.create(model=self.model, messages=messages)
+        _openai_usage(response.model or self.model, response.usage)
         return response.choices[0].message.content.strip()
 
     def chat_stream(self, messages):
         """답을 만들어지는 대로 조금씩 돌려준다(스트리밍)."""
-        response = self.client.chat.completions.create(model=self.model, messages=messages, stream=True)
+        # include_usage: 마지막 조각에 토큰 수가 함께 온다
+        response = self.client.chat.completions.create(model=self.model, messages=messages, stream=True,
+                                                       stream_options={"include_usage": True})
+        usage = None
         for event in response:
+            if getattr(event, "usage", None):
+                usage = event.usage
             if event.choices and event.choices[0].delta.content:
                 yield event.choices[0].delta.content
+        _openai_usage(self.model, usage)
 
 
 class ClaudeLLM:
@@ -88,13 +111,16 @@ class ClaudeLLM:
         """정해진 형식의 답이 필요할 때. 답에서 JSON 객체 하나를 찾아 dict로 돌려준다."""
         system = system + "\n\n반드시 JSON 객체 하나만 출력한다. 설명이나 코드 블록 표시는 붙이지 않는다."
         response = self.client.beta.messages.create(**self._request(system, [{"role": "user", "content": user}]))
+        _claude_usage(response)
         if response.stop_reason == "refusal":
             raise ValueError("Claude가 요청을 거절했습니다.")
         return parse_json_object(self._text(response))
 
     def complete_text(self, messages):
         system, turns = self.to_claude(messages)
-        return self._text(self.client.beta.messages.create(**self._request(system, turns)))
+        response = self.client.beta.messages.create(**self._request(system, turns))
+        _claude_usage(response)
+        return self._text(response)
 
     def chat_stream(self, messages):
         """답을 만들어지는 대로 조금씩 돌려준다(스트리밍)."""
@@ -104,7 +130,9 @@ class ClaudeLLM:
             for text in stream.text_stream:
                 sent = True
                 yield text
-            if stream.get_final_message().stop_reason == "refusal" and not sent:
+            final = stream.get_final_message()
+            _claude_usage(final)
+            if final.stop_reason == "refusal" and not sent:
                 yield self.REFUSAL_NOTICE
 
 
@@ -151,6 +179,7 @@ class FakeLLM:
         return f"(가짜 응답) {body}"
 
     def complete_text(self, messages):
+        tracing.record_llm(self.model)
         return self._reply(messages)
 
     def chat_stream(self, messages):
@@ -158,6 +187,7 @@ class FakeLLM:
         for i in range(0, len(text), 4):
             time.sleep(self.delay)
             yield text[i:i + 4]
+        tracing.record_llm(self.model)
 
 
 def make_llm(settings):

@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
-from app import when
+from app import tracing, when
 from app.logs import log
 from app.tools import CITIES, TOOLS
 
@@ -135,6 +135,16 @@ def model_choose(message, history, now, location, llm):
 
 
 def choose(message, history, now, location, llm):
+    with tracing.observation("choose-tools", as_type="generation", model=llm.model,
+                             input={"message": message, "location": location}) as step:
+        result = _choose(message, history, now, location, llm)
+        step.update(output={"tools": result.tools, "confidence": result.confidence, "decided_by": result.decided_by,
+                            "action": result.action, "reason": result.reason, "guards": result.guards},
+                    metadata={"decided_by": result.decided_by, "confidence": result.confidence})
+    return result
+
+
+def _choose(message, history, now, location, llm):
     if getattr(llm, "can_reason", False):
         try:
             result = model_choose(message, history, now, location, llm)
