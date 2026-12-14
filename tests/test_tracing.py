@@ -116,11 +116,24 @@ def test_feedback_and_report_become_scores_on_the_reply_trace(monkeypatch):
     assert client.post("/api/feedback", json={"message_id": message_id, "liked": False}).status_code == 200
     assert client.post("/api/report", json={"message_id": message_id, "reason": "연락처 010-1234-5678 이 보여요"}).status_code == 200
     feedback, report = fake.scores
-    assert feedback == {"name": "user-feedback", "value": 0, "trace_id": "trace-fake-1", "data_type": "BOOLEAN",
+    assert feedback == {"name": "user-feedback", "value": 0, "trace_id": "trace-fake-1",
+                        "score_id": "trace-fake-1-user-feedback", "data_type": "BOOLEAN",
                         "comment": None, "environment": "test"}
     assert report["name"] == "report" and report["value"] == 1 and report["data_type"] == "BOOLEAN"
     assert "010-1234-5678" not in report["comment"] and "[전화번호]" in report["comment"]
     assert fake.flushed >= 3  # 대화 1번 + 반응 2번
+
+
+def test_same_reply_feedback_keeps_one_score_id(monkeypatch):
+    # 같은 답에 여러 번 눌러도 score_id 가 같아 Langfuse에서 하나로 덮어써진다.
+    fake = FakeClient()
+    monkeypatch.setattr(tracing, "_client", fake)
+    client = TestClient(app)
+    message_id = last_reply_id(client)
+    for liked in (True, True, False):
+        client.post("/api/feedback", json={"message_id": message_id, "liked": liked})
+    assert {s["score_id"] for s in fake.scores} == {"trace-fake-1-user-feedback"}
+    assert fake.scores[-1]["value"] == 0
 
 
 def test_cannot_score_someone_elses_message(monkeypatch):
