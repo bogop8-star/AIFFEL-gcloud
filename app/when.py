@@ -50,6 +50,21 @@ def day_offset(text, now):
     return None
 
 
+SHIFT_WORDS = {"전날": -1, "이틀 전": -2, "사흘 전": -3, "다음 날": 1, "다음날": 1, "이튿날": 1}
+
+
+def relative_day(text, now):
+    """'금요일 시험 전날', '모레 출발 이틀 전'처럼 기준일에서 앞뒤로 옮긴 날짜. 기준일이나 옮길 말이 없으면 None.
+    모델은 요일을 찾은 뒤 하루를 빼는 계산을 자주 틀린다. 날짜 계산은 코드가 한다."""
+    shift = next((n for word, n in SHIFT_WORDS.items() if word in text), None)
+    if shift is None:
+        return None
+    offset = day_offset(text, now)
+    if offset is None:
+        return None
+    return (now + timedelta(days=offset + shift)).date()
+
+
 def parse_when(text, now):
     """'내일 아침', '목요일 저녁 7시', '30분 뒤' 같은 표현을 시각으로 바꾼다. 못 읽으면 None."""
     m = re.search(r"(\d+)\s*(분|시간)\s*(뒤|후|있다가)", text)

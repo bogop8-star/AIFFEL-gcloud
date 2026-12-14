@@ -3,10 +3,14 @@
 1. 모델이 메시지와 최근 대화를 읽고 도구를 0~2개 고른다. 확신도(0~1)와 이유를 함께 낸다.
 2. 안전장치: 확신도가 기준보다 낮으면 도구를 쓰지 않고 되묻는다(코드 규칙).
 fake 모드처럼 모델을 쓰지 않을 때나 모델 응답을 읽지 못했을 때는 키워드 규칙이 같은 형식으로 답한다.
+
+도구 선택 지시문은 Langfuse 프롬프트 관리의 "router" 프롬프트에서 가져온다(ENV=production 이면 production 라벨,
+그 밖에는 staging 라벨). 도구 목록은 {{tools}} 변수로 채운다. 가져오지 못하면 아래 router_template() 의 문장을 쓴다.
 """
+import os
 import re
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from app import tracing, when
 from app.logs import log
@@ -26,8 +30,39 @@ CANCEL_WORDS = ["취소", "지워", "없던 걸로", "안 알려 줘도", "안 �
 LIST_PATTERN = re.compile(r"(약속|알림|리마인드).*(뭐|목록|있어|있지|있었|보여|확인)")
 
 
+PROMPT_NAME = "router"
+
+
+def tool_list():
+    """지시문의 {{tools}} 자리에 들어갈 도구 목록. 코드의 TOOLS 에서 만든다."""
+    return "\n".join(f"- {name}: {t['desc']}. 인자 {t['args']}" for name, t in TOOLS.items())
+
+
 def router_prompt():
-    tools = "\n".join(f"- {name}: {t['desc']}. 인자 {t['args']}" for name, t in TOOLS.items())
+    """도구 목록을 채운 코드 속 지시문. Langfuse 에서 가져오지 못할 때 이 문장으로 답한다."""
+    return router_template().replace("{{tools}}", tool_list())
+
+
+def prompt_label():
+    """운영은 production, 그 밖(staging, local)은 staging 라벨의 지시문을 쓴다."""
+    return "production" if os.environ.get("ENV", "local").strip() == "production" else "staging"
+
+
+def load_router_prompt(label=None):
+    """(채운 지시문, Langfuse 프롬프트 또는 None). 가져오지 못하면 코드 속 문장과 None."""
+    prompt = tracing.get_prompt(PROMPT_NAME, label or prompt_label(), router_template())
+    if prompt is None:
+        return router_prompt(), None
+    try:
+        return prompt.compile(tools=tool_list()), prompt
+    except Exception as error:  # 변수가 맞지 않는 버전이면 코드 속 문장으로 답한다
+        log("WARNING", "router 프롬프트 채우기 실패, 코드 속 지시문을 씀", error=type(error).__name__)
+        return router_prompt(), None
+
+
+def router_template():
+    """Langfuse router 프롬프트 버전 1과 같은 문장. 도구 목록은 {{tools}} 변수로 둔다."""
+    tools = "{{tools}}"
     return "\n".join([
         "너는 AI 친구 서비스에서 사용자 메시지에 답하기 전에 필요한 도구를 고르는 선택기다.",
         "쓸 수 있는 도구:",
@@ -57,6 +92,7 @@ class ToolChoice:
     decided_by: str                      # model, rule
     action: str = "answer"               # answer, clarify
     guards: list = field(default_factory=list)
+    prompt: object = None                # 쓴 Langfuse 프롬프트(트레이스 연결용). 코드 속 문장이면 None
 
 
 # ── 키워드 규칙 ─────────────────────────────────────────────────────
@@ -112,17 +148,18 @@ def rule_choose(message, now, location):
 
 # ── 모델 ────────────────────────────────────────────────────────────
 
-def model_choose(message, history, now, location, llm):
+def model_choose(message, history, now, location, llm, label=None):
     recent = "\n".join(f"{m['role']}: {m['content']}" for m in history[-4:]) or "(없음)"
     user = (f"[지금] {now.isoformat()} ({when.WEEKDAYS[now.weekday()]}요일)\n[달력]\n{when.calendar_hint(now)}\n"
             f"[사용자 지역] {location}\n[최근 대화]\n{recent}\n\n[메시지]\n{message}")
-    data = llm.complete_json(router_prompt(), user)
+    system, prompt = load_router_prompt(label)
+    data = llm.complete_json(system, user)
     tools = []
     for t in data.get("tools") or []:
         if isinstance(t, dict) and t.get("name") in TOOLS:
             tools.append({"name": t["name"], "args": t.get("args") if isinstance(t.get("args"), dict) else {}})
     confidence = max(0.0, min(1.0, float(data.get("confidence", 0))))
-    result = ToolChoice(tools[:MAX_TOOLS], confidence, str(data.get("reason", "")), "model")
+    result = ToolChoice(tools[:MAX_TOOLS], confidence, str(data.get("reason", "")), "model", prompt=prompt)
 
     # 안전장치: 지난 연도로 적힌 날짜는 올해로 고친다
     for t in result.tools:
@@ -131,6 +168,18 @@ def model_choose(message, history, now, location, llm):
                 t["args"][key], fixed = when.fix_year(t["args"][key], now)
                 if fixed:
                     result.guards.append(f"{t['name']} 의 {key} 연도가 지난 연도라 {now.year}년으로 고쳤습니다.")
+
+    # 안전장치: '금요일 시험 전날'처럼 기준일에서 앞뒤로 옮기는 날짜는 코드가 계산한다. 시각은 모델 값을 둔다
+    day = when.relative_day(message, now)
+    for t in result.tools:
+        if day and t["name"] == "create_reminder" and t["args"].get("due_at"):
+            try:
+                due = datetime.fromisoformat(str(t["args"]["due_at"]))
+            except ValueError:
+                continue
+            if due.date() != day:
+                t["args"]["due_at"] = due.replace(year=day.year, month=day.month, day=day.day).isoformat()
+                result.guards.append(f"create_reminder 의 날짜를 계산해 {day.isoformat()} 로 고쳤습니다.")
     return result
 
 
@@ -140,7 +189,8 @@ def choose(message, history, now, location, llm):
         result = _choose(message, history, now, location, llm)
         step.update(output={"tools": result.tools, "confidence": result.confidence, "decided_by": result.decided_by,
                             "action": result.action, "reason": result.reason, "guards": result.guards},
-                    metadata={"decided_by": result.decided_by, "confidence": result.confidence})
+                    metadata={"decided_by": result.decided_by, "confidence": result.confidence},
+                    prompt=result.prompt)   # 트레이스에서 쓴 프롬프트 이름과 버전이 보이게 연결한다
     return result
 
 

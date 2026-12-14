@@ -216,6 +216,20 @@ def score(trace_id, name, value, comment=None):
         return False
 
 
+def get_prompt(name, label, fallback):
+    """Langfuse 프롬프트 관리에서 라벨이 붙은 text 프롬프트를 가져온다.
+    계측이 꺼져 있으면 None. 가져오지 못하면 SDK가 fallback 문장으로 만든 프롬프트를 돌려준다(is_fallback=True).
+    SDK는 가져온 프롬프트를 캐시해 두고 재사용한다."""
+    if _client is None:
+        return None
+    try:
+        return _client.get_prompt(name, label=label, type="text", fallback=fallback,
+                                  max_retries=1, fetch_timeout_seconds=3)
+    except Exception as error:
+        log("WARNING", "Langfuse 프롬프트 가져오기 실패", prompt=name, error=type(error).__name__)
+        return None
+
+
 def flush():
     """쌓인 기록을 바로 보낸다. Cloud Run은 응답 뒤에 CPU를 거의 주지 않으므로 응답을 닫기 전에 부른다."""
     if _client is None:
