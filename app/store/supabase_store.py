@@ -74,6 +74,11 @@ class SupabaseStore:
     def add_message(self, uid, role, content, meta=None):
         return self._message(self._insert("messages", {"user_id": uid, "role": role, "content": content, "meta": meta or {}}))
 
+    def get_message(self, uid, message_id):
+        """이 사용자의 메시지 하나. 다른 사용자의 메시지면 None."""
+        rows = self._get("messages", user_id=f"eq.{uid}", id=f"eq.{int(message_id)}", limit=1)
+        return self._message(rows[0]) if rows else None
+
     def recent_messages(self, uid, limit):
         rows = self._get("messages", user_id=f"eq.{uid}", order="id.desc", limit=limit)
         return [self._message(r) for r in reversed(rows)]
