@@ -13,6 +13,7 @@
 - https://langfuse.com/docs/observability/sdk/advanced-features
 - https://langfuse.com/docs/observability/features/masking
 - https://langfuse.com/docs/observability/sdk/upgrade-path/python-v3-to-v4 (update_current_trace → propagate_attributes)
+- https://langfuse.com/docs/evaluation/evaluation-methods/scores-via-sdk (create_score, BOOLEAN 은 1=true, 0=false)
 """
 import contextvars
 import os
@@ -111,6 +112,11 @@ class _Observation:
         self.inner = inner
         self.stack = stack
 
+    @property
+    def trace_id(self):
+        """이 관찰 단위가 속한 트레이스 ID. 계측이 꺼져 있으면 None."""
+        return getattr(self.inner, "trace_id", None) if self.inner is not None else None
+
     def annotate(self, tags=None, metadata=None):
         """트레이스 중간에 알게 된 값(고른 도구, 확신도 등)을 이 관찰 단위와 이후 관찰 단위에 덧붙인다.
         metadata 값은 문자열로 바꿔 200자 이내로 자른다(SDK 규칙)."""
@@ -189,6 +195,21 @@ def in_one_context(generator):
             yield item
     finally:
         context.run(generator.close)
+
+
+def score(trace_id, name, value, comment=None):
+    """트레이스에 BOOLEAN 점수(1=true, 0=false)를 붙인다. 계측이 꺼져 있거나 트레이스 ID가 없으면 건너뛴다.
+    보냈으면 True."""
+    if _client is None or not trace_id:
+        return False
+    try:
+        # environment 를 트레이스와 맞춘다. 지정하지 않으면 default 로 남아 환경으로 걸러 볼 때 빠진다.
+        _client.create_score(name=name, value=1 if value else 0, trace_id=trace_id, data_type="BOOLEAN",
+                             comment=mask(comment)[:500] if comment else None, environment=_environment())
+        return True
+    except Exception as error:  # 점수 전송이 실패해도 사용자 요청은 그대로 처리한다
+        log("WARNING", "Langfuse 점수 전송 실패", error=type(error).__name__)
+        return False
 
 
 def flush():

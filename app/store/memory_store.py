@@ -47,6 +47,10 @@ class MemoryStore:
             self._user(uid)["messages"].append(m)
         return m
 
+    def get_message(self, uid, message_id):
+        """이 사용자의 메시지 하나. 다른 사용자의 메시지면 None."""
+        return next((m for m in self._user(uid)["messages"] if m["id"] == message_id), None)
+
     def recent_messages(self, uid, limit):
         return list(self._user(uid)["messages"][-limit:])
 

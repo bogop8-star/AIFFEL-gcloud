@@ -194,10 +194,36 @@ async def read_photo(photo: UploadFile, user: User = Depends(current_user)):
         raise HTTPException(500, str(error)) from error
 
 
+class FeedbackRequest(BaseModel):
+    message_id: int
+    liked: bool  # 좋아요 True, 별로예요 False
+
+
+def own_reply(user, message_id):
+    """로그인한 사용자의 캐릭터 답인지 서버에서 확인한다. 남의 메시지나 없는 메시지면 404."""
+    message = store.get_message(user.id, message_id)
+    if not message or message["role"] != "assistant":
+        raise HTTPException(404, "메시지를 찾지 못했습니다")
+    return message
+
+
+@app.post("/api/feedback")
+def feedback(req: FeedbackRequest, user: User = Depends(current_user)):
+    """좋아요, 별로예요를 그 답을 만든 트레이스의 user-feedback 점수(BOOLEAN)로 보낸다."""
+    message = own_reply(user, req.message_id)
+    scored = tracing.score(message["meta"].get("trace_id"), "user-feedback", req.liked)
+    tracing.flush()  # Cloud Run은 응답 뒤 CPU를 거의 주지 않으므로 응답 전에 보낸다
+    log("INFO", "답변 반응", message_id=req.message_id, liked=req.liked, scored=scored)
+    return {"ok": True}
+
+
 @app.post("/api/report")
 def report(req: ReportRequest, user: User = Depends(current_user)):
-    # 지금은 로그로만 남긴다. 관측 도구를 붙이면 그 도구의 점수로 보낸다.
-    log("WARNING", "부적절한 답변 신고", message_id=req.message_id, reason_length=len(req.reason))
+    """부적절한 답 신고. 로그에는 사유 글자 수만 남기고, 사유는 report 점수의 comment 로만 보낸다."""
+    message = own_reply(user, req.message_id)
+    scored = tracing.score(message["meta"].get("trace_id"), "report", True, comment=req.reason.strip() or None)
+    tracing.flush()
+    log("WARNING", "부적절한 답변 신고", message_id=req.message_id, reason_length=len(req.reason), scored=scored)
     return {"ok": True}
 
 
