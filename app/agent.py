@@ -65,7 +65,7 @@ def _run_turn(message, uid, llm, store, show_panel, turn):
             yield {"type": "turn", "tools": [], "confidence": None, "reason": "", "decided_by": "rule",
                    "action": "safety", "guards": guards}
         yield {"type": "delta", "text": CRISIS_REPLY}
-        saved = store.add_message(uid, "assistant", CRISIS_REPLY, {"action": "safety", "guards": guards})
+        saved = store.add_message(uid, "assistant", CRISIS_REPLY, _with_trace({"action": "safety", "guards": guards}, turn))
         log("WARNING", "위기 표현 안전 응답")
         yield {"type": "done", "message_id": saved["id"]}
         return CRISIS_REPLY
@@ -108,7 +108,7 @@ def _run_turn(message, uid, llm, store, show_panel, turn):
         step.update(output=reply)
     meta = {"tools": [t["name"] for t in choice.tools], "confidence": choice.confidence,
             "action": choice.action, "guards": choice.guards}
-    saved = store.add_message(uid, "assistant", reply, meta)
+    saved = store.add_message(uid, "assistant", reply, _with_trace(meta, turn))
 
     # ⑤ 기억 정리
     yield {"type": "memory_start"}
@@ -118,6 +118,13 @@ def _run_turn(message, uid, llm, store, show_panel, turn):
            "updated": [m["text"] for m in changes["updated"]], "removed": [m["text"] for m in changes["removed"]]}
     yield {"type": "done", "message_id": saved["id"]}
     return reply
+
+
+def _with_trace(meta, observation):
+    """답 메시지 meta 에 트레이스 ID를 함께 저장한다. 사용자가 반응을 남기면 서버가 이 값으로 점수를 붙인다."""
+    if observation.trace_id:
+        meta = {**meta, "trace_id": observation.trace_id}
+    return meta
 
 
 def greet(uid, llm, store):
@@ -147,6 +154,7 @@ def greet(uid, llm, store):
                              metadata={"reminders": len(due), "first_meeting": not last}) as step:
         text = llm.complete_text(messages)
         step.update(output=text)
-    saved = store.add_message(uid, "assistant", text, {"action": "greeting", "reminders": [r["id"] for r in due]})
+    saved = store.add_message(uid, "assistant", text,
+                              _with_trace({"action": "greeting", "reminders": [r["id"] for r in due]}, step))
     log("INFO", "먼저 말 걸기", reminders=len(due))
     return {"id": saved["id"], "text": text, "reminders": [r["text"] for r in due]}
