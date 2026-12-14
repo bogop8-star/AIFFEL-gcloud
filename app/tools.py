@@ -147,6 +147,42 @@ def holidays_of(year):
     return _holiday_cache[year]
 
 
+DAY_COUNTS = {3: "사흘", 4: "나흘", 5: "닷새", 6: "엿새", 7: "이레"}
+
+
+def is_day_off(d):
+    """주말이거나 공휴일이면 쉬는 날."""
+    return d.weekday() >= 5 or any(h == d for h, _ in holidays_of(d.year))
+
+
+def long_weekends(found):
+    """공휴일이 주말과 이어져 사흘 이상 쉬는 기간. [(시작, 끝)]. 모델이 요일을 보고 연휴를 계산하다 틀리므로 코드가 센다."""
+    blocks = []
+    for d, _ in found:
+        if blocks and blocks[-1][0] <= d <= blocks[-1][1]:
+            continue
+        start = end = d
+        while is_day_off(start - timedelta(days=1)):
+            start -= timedelta(days=1)
+        while is_day_off(end + timedelta(days=1)):
+            end += timedelta(days=1)
+        if (end - start).days + 1 >= 3:
+            blocks.append((start, end))
+    return blocks
+
+
+def span_label(start, end, base_year):
+    """12월 25일(금)~27일(일), 사흘 연휴 형태. 달이 바뀌면 끝에도 달을, 기준 연도와 다르면 연도를 쓴다."""
+    days = (end - start).days + 1
+    tail = when.date_label(end) if end.month != start.month else f"{end.day}일({when.WEEKDAYS[end.weekday()]})"
+    return f"{with_year(start, base_year)}~{tail}, {DAY_COUNTS.get(days, f'{days}일')} 연휴"
+
+
+def with_year(d, base_year):
+    """기준 연도와 다르면 연도를 붙인다. 모델이 '내년 1월 1일'을 올해로 착각하지 않게 한다."""
+    return when.date_label(d) if d.year == base_year else f"{d.year}년 {when.date_label(d)}"
+
+
 def get_holidays(args, ctx):
     today = when.now_in(ctx.timezone).date()
     try:
@@ -157,13 +193,28 @@ def get_holidays(args, ctx):
     found = []
     for year in range(start.year, end.year + 1):
         found += [(d, n) for d, n in holidays_of(year) if start <= d <= end]
+    found.sort()
     data = {"from": start.isoformat(), "to": end.isoformat(),
             "holidays": [{"date": d.isoformat(), "name": n} for d, n in found]}
     if not found:
-        return ToolResult("get_holidays", True, f"{start}부터 {end}까지 공휴일이 없습니다.", data)
-    listed = ", ".join(f"{when.date_label(d)} {n}" for d, n in found[:6])
+        # 기간 밖: 없다고만 하면 모델이 다음 공휴일을 지어낸다. 기간 뒤 첫 공휴일을 함께 알려 준다
+        after = sorted((d, n) for year in (end.year, end.year + 1) for d, n in holidays_of(year) if d > end)
+        text = f"{start}부터 {end}까지 공휴일이 없습니다."
+        if after:
+            d, n = after[0]
+            data["next_holiday"] = {"date": d.isoformat(), "name": n}
+            text += f" 이 기간 뒤 첫 공휴일은 {with_year(d, start.year)} {n}입니다."
+        return ToolResult("get_holidays", True, text, data)
+    listed = ", ".join(f"{with_year(d, start.year)} {n}" for d, n in found[:6])
     more = f" 외 {len(found) - 6}일" if len(found) > 6 else ""
-    return ToolResult("get_holidays", True, f"{start}~{end} 공휴일: {listed}{more}.", data)
+    text = f"{start}~{end} 공휴일: {listed}{more}."
+    blocks = long_weekends(found[:6])
+    data["long_weekends"] = [{"from": a.isoformat(), "to": b.isoformat(), "days": (b - a).days + 1} for a, b in blocks]
+    if blocks:
+        text += " 주말과 이어진 연휴: " + "; ".join(span_label(a, b, start.year) for a, b in blocks) + "."
+    else:
+        text += " 주말과 이어져 사흘 이상 쉬는 연휴는 없습니다."
+    return ToolResult("get_holidays", True, text, data)
 
 
 # ── 약속 도구 ──────────────────────────────────────────────────────
