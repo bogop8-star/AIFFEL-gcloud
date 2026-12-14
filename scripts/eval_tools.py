@@ -8,7 +8,7 @@
 """
 import json
 import sys
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -47,6 +47,30 @@ def args_match(expected, actual):
     return wrong
 
 
+def holiday_range(args):
+    """get_holidays 가 실제로 조회할 기간. 인자가 없거나 틀리면 도구처럼 오늘부터 1년으로 본다."""
+    today = NOW.date()
+    try:
+        start = date.fromisoformat(str(args.get("from") or today.isoformat())[:10])
+        end = date.fromisoformat(str(args.get("to") or (today + timedelta(days=365)).isoformat())[:10])
+    except ValueError:
+        start, end = today, today + timedelta(days=365)
+    return start, end
+
+
+def covers(row, tools):
+    """다음 공휴일(next_holiday)이나 꼭 들어가야 할 날짜(covers_date)가 get_holidays 조회 기간에 들어가는지 본다.
+    정답 기간을 정해 두면 다른 올바른 기간(예: 인자 없이 1년)도 오답이 되므로, 날짜 포함 여부만 코드로 판정한다."""
+    want = row.get("next_holiday") or row.get("covers_date")
+    if not want:
+        return []
+    ranges = [holiday_range(t["args"]) for t in tools if t["name"] == "get_holidays"]
+    if any(start <= date.fromisoformat(want) <= end for start, end in ranges):
+        return []
+    shown = ", ".join(f"{s}~{e}" for s, e in ranges) or "조회 없음"
+    return [f"조회 기간에 {want} 없음: {shown}"]
+
+
 def main():
     use_rule = "--rule" in sys.argv
     llm = None if use_rule else make_llm(load_settings())
@@ -71,6 +95,7 @@ def main():
             got = {t["name"]: t["args"] for t in choice.tools}
             for name, expected in row["expected_args"].items():
                 wrong += args_match(expected, got.get(name, {}))
+            wrong += covers(row, choice.tools)
             if not wrong:
                 args_ok += 1
         if not tools_right or wrong:
