@@ -199,12 +199,16 @@ def in_one_context(generator):
 
 def score(trace_id, name, value, comment=None):
     """트레이스에 BOOLEAN 점수(1=true, 0=false)를 붙인다. 계측이 꺼져 있거나 트레이스 ID가 없으면 건너뛴다.
-    보냈으면 True."""
+    보냈으면 True.
+
+    score_id 를 "트레이스 ID-점수 이름"으로 고정한다. Langfuse는 같은 id의 점수를 새로 쌓지 않고 덮어쓰므로
+    같은 답에 여러 번 눌러도 점수는 하나만 남고, 👍에서 👎로 바꾸면 마지막 반응이 남는다."""
     if _client is None or not trace_id:
         return False
     try:
         # environment 를 트레이스와 맞춘다. 지정하지 않으면 default 로 남아 환경으로 걸러 볼 때 빠진다.
-        _client.create_score(name=name, value=1 if value else 0, trace_id=trace_id, data_type="BOOLEAN",
+        _client.create_score(name=name, value=1 if value else 0, trace_id=trace_id, score_id=f"{trace_id}-{name}",
+                             data_type="BOOLEAN",
                              comment=mask(comment)[:500] if comment else None, environment=_environment())
         return True
     except Exception as error:  # 점수 전송이 실패해도 사용자 요청은 그대로 처리한다
