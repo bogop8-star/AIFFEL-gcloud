@@ -19,7 +19,7 @@ from datetime import timedelta
 from app import memory, tracing, when
 from app.logs import log
 from app.persona import DEFAULT_CHARACTER, build_persona
-from app.router import choose
+from app.router import AB_LABELS, ab_group, choose
 from app.safety import CRISIS_REPLY, is_crisis
 from app.tools import TOOLS, Context, run_tool
 
@@ -71,7 +71,12 @@ def _run_turn(message, uid, llm, store, show_panel, turn):
         return CRISIS_REPLY
 
     # ② 도구 선택
-    choice = choose(message, history, now, settings["location"], llm)
+    group = ab_group(uid)
+    if group:   # 도구 선택 전에 붙여 이 턴의 이후 단계를 모두 그룹으로 걸러 볼 수 있게 한다
+        turn.annotate(metadata={"ab_variant": group})
+    choice = choose(message, history, now, settings["location"], llm, group)
+    if group and choice.ab_label != AB_LABELS[group]:   # 그룹의 지시문을 쓰지 못한 답. 비교할 때 뺀다
+        turn.annotate(metadata={"ab_fallback": True})
     turn.annotate(tags=[t["name"] for t in choice.tools],
                   metadata={"tools": ",".join(t["name"] for t in choice.tools) or "none",
                             "confidence": round(choice.confidence, 2), "safety": False})
