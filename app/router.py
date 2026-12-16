@@ -6,7 +6,12 @@ fake 모드처럼 모델을 쓰지 않을 때나 모델 응답을 읽지 못했�
 
 도구 선택 지시문은 Langfuse 프롬프트 관리의 "router" 프롬프트에서 가져온다(ENV=production 이면 production 라벨,
 그 밖에는 staging 라벨). 도구 목록은 {{tools}} 변수로 채운다. 가져오지 못하면 아래 router_template() 의 문장을 쓴다.
+
+A/B 테스트: 환경변수 AB_TEST=on 이면 사용자 ID로 그룹을 정해 prod-a 또는 prod-b 라벨의 지시문을 쓴다.
+그 라벨을 쓰지 못하면 production 라벨, 그것도 안 되면 코드 속 문장으로 답한다. off 거나 없으면 위와 같다.
+근거 문서: https://langfuse.com/docs/prompt-management/features/a-b-testing
 """
+import hashlib
 import os
 import re
 from dataclasses import dataclass, field
@@ -26,6 +31,17 @@ KEYWORDS = {
 }
 # "토요일 날씨 알려 줘"는 약속이 아니다. 약속은 "~라고 알려 줘", "잊지 않게", "리마인드"처럼 부탁하는 말이 있어야 한다.
 ASK_PATTERN = re.compile(r"(라고|으라고|하라고)\s*(꼭\s*)?(알려|말해)|잊지 않게|리마인드|깨워")
+# 모델이 고른 약속 저장을 허락할 때 보는 말. 키워드 규칙(ASK_PATTERN)보다 넓게 받는다.
+REMIND_PATTERN = re.compile(
+    r"(잊지|까먹지)\s*(않|말|마)|(잊으면|까먹으면)\s*안|챙겨\s*(줘|주)"
+    r"|(알람|알림)\s*(을|좀|하나)?\s*(맞춰|설정|걸어|등록|추가|해\s*줘|부탁)|(등록|저장|추가|예약|설정)해\s*(줘|주|줄)")
+TELL_PATTERN = re.compile(r"(알려|말해|얘기해|이야기해)\s*(줘|주|줄|달)")
+OFFER_PATTERN = re.compile(r"(알려|말해|얘기해|깨워|챙겨)\s*(줄까|드릴까)|(알림|알람|약속).{0,12}(할까|줄까|둘까|맞출까)")
+# 시각만 말한 메시지. 방금 한 부탁의 시각을 답하거나 고치는 말이다("내일 아침 8시", "아니 9시로 바꿔 줘").
+TIME_ONLY_PATTERN = re.compile(
+    r"(아니|음|그럼|그러면|그냥|[\s,.!~]|오늘|내일|모레|글피|(이번|다음)\s*주|[월화수목금토일]요일|새벽|아침|오전|점심|오후|저녁|밤"
+    r"|\d+\s*(시간|시|분|일|월)|반|뒤|후|에|으?로|쯤|정도|말고|(해|바꿔|옮겨|미뤄|당겨)\s*줘|부탁해)+")
+DATE_PATTERN = re.compile(r"\d+\s*(월|일|주)|주말|정오|자정|(이번|다음)\s*(주|달)")
 CANCEL_WORDS = ["취소", "지워", "없던 걸로", "안 알려 줘도", "안 알려줘도"]
 LIST_PATTERN = re.compile(r"(약속|알림|리마인드).*(뭐|목록|있어|있지|있었|보여|확인)")
 
@@ -46,6 +62,32 @@ def router_prompt():
 def prompt_label():
     """운영은 production, 그 밖(staging, local)은 staging 라벨의 지시문을 쓴다."""
     return "production" if os.environ.get("ENV", "local").strip() == "production" else "staging"
+
+
+AB_LABELS = {"a": "prod-a", "b": "prod-b"}
+AB_THRESHOLD = 50   # 0~99 중 이 값보다 작으면 A. B를 10%로 시작하려면 90
+
+
+def ab_group(uid):
+    """AB_TEST=on 일 때 이 사용자의 그룹("a" 또는 "b"). 꺼져 있거나 사용자 ID가 없으면 None.
+    파이썬 hash()는 프로세스마다 값이 달라 재시작하면 그룹이 섞인다. 늘 같은 값이 나오는 SHA-256을 쓴다."""
+    if os.environ.get("AB_TEST", "off").strip().lower() != "on" or not uid:
+        return None
+    number = int(hashlib.sha256(f"{PROMPT_NAME}:{uid}".encode()).hexdigest(), 16) % 100
+    return "a" if number < AB_THRESHOLD else "b"
+
+
+def load_ab_prompt(group):
+    """(채운 지시문, Langfuse 프롬프트, 실제로 쓴 라벨). 그룹 라벨 → production 라벨 → 코드 속 문장 순서로 시도한다."""
+    for label in (AB_LABELS[group], "production"):
+        prompt = tracing.get_prompt(PROMPT_NAME, label, None)   # fallback 이 없으면 실패할 때 None
+        if prompt is None:
+            continue
+        try:
+            return prompt.compile(tools=tool_list()), prompt, label
+        except Exception as error:
+            log("WARNING", "router 프롬프트 채우기 실패", label=label, error=type(error).__name__)
+    return router_prompt(), None, None
 
 
 def load_router_prompt(label=None):
@@ -91,8 +133,10 @@ class ToolChoice:
     reason: str
     decided_by: str                      # model, rule
     action: str = "answer"               # answer, clarify
+    question: str = ""                   # clarify 일 때 꼭 물을 것. 비어 있으면 무엇을 원하는지 되묻는다
     guards: list = field(default_factory=list)
     prompt: object = None                # 쓴 Langfuse 프롬프트(트레이스 연결용). 코드 속 문장이면 None
+    ab_label: str | None = None          # A/B 테스트에서 실제로 쓴 라벨. 그룹 라벨과 다르면 대체된 답이다
 
 
 # ── 키워드 규칙 ─────────────────────────────────────────────────────
@@ -146,20 +190,83 @@ def rule_choose(message, now, location):
     return ToolChoice(picked, 0.75, f"'{labels}' 관련 표현이 들어 있습니다.", "rule")
 
 
+# ── 약속 부탁인지 확인 ──────────────────────────────────────────────
+
+def asks_reminder(message, now):
+    """나중에 알려 달라는 부탁인지. '내일 8시에 알려 줘'는 맞고 '내일 날씨 알려 줘'는 아니다."""
+    if ASK_PATTERN.search(message) or REMIND_PATTERN.search(message):
+        return True
+    about_info = any(w in message for words in KEYWORDS.values() for w in words)
+    return bool(TELL_PATTERN.search(message) and when.parse_when(message, now) and not about_info)
+
+
+def reminder_open(recent, now):
+    """최근 대화에 아직 저장하지 않은 약속 부탁이 있는지. '몇 시에?' 하고 되물은 뒤의 '8시'를 받으려고 본다.
+    recent 는 저장소의 메시지(role, content, meta). 모델에 보이는 최근 4개만 본다."""
+    opened = False
+    for m in recent[-4:]:
+        meta = m.get("meta") or {}
+        if m["role"] == "user":
+            opened = opened or asks_reminder(m["content"], now)
+        elif "create_reminder" in (meta.get("tools") or []) and meta.get("reminder_saved", True):
+            opened = False   # 이미 저장했다
+        elif OFFER_PATTERN.search(m["content"]):
+            opened = True    # "알려 줄까?" 하고 먼저 물었다
+    return opened
+
+
+def may_create_reminder(message, now, still_open, history=()):
+    """이번 메시지로 약속을 저장해도 되는지. 새로 부탁했거나, 끝나지 않은 부탁에 답했거나, 방금 한 부탁의 시각을 고친 말이어야 한다."""
+    if asks_reminder(message, now) or (still_open and not message.rstrip().endswith("?")):
+        return True
+    just_asked = any(m["role"] == "user" and asks_reminder(m["content"], now) for m in history[-2:])
+    return just_asked and bool(TIME_ONLY_PATTERN.fullmatch(message)) and has_time(message, now)
+
+
+def has_time(text, now):
+    return bool(when.parse_when(text, now) or DATE_PATTERN.search(text))
+
+
+def time_known(message, history, now):
+    """언제 알려 줄지 사용자가 말했는지. 새 부탁이면 그 메시지만, 이어서 답한 말이면 최근에 사용자가 한 말도 본다."""
+    said = [message] if asks_reminder(message, now) else [message, *(m["content"] for m in history[-4:] if m["role"] == "user")]
+    return any(has_time(text, now) for text in said)
+
+
 # ── 모델 ────────────────────────────────────────────────────────────
 
-def model_choose(message, history, now, location, llm, label=None):
+def model_choose(message, history, now, location, llm, label=None, group=None, still_open=False):
     recent = "\n".join(f"{m['role']}: {m['content']}" for m in history[-4:]) or "(없음)"
     user = (f"[지금] {now.isoformat()} ({when.WEEKDAYS[now.weekday()]}요일)\n[달력]\n{when.calendar_hint(now)}\n"
             f"[사용자 지역] {location}\n[최근 대화]\n{recent}\n\n[메시지]\n{message}")
-    system, prompt = load_router_prompt(label)
+    ab_label = None
+    if group:
+        system, prompt, ab_label = load_ab_prompt(group)
+    else:
+        system, prompt = load_router_prompt(label)
     data = llm.complete_json(system, user)
     tools = []
     for t in data.get("tools") or []:
         if isinstance(t, dict) and t.get("name") in TOOLS:
             tools.append({"name": t["name"], "args": t.get("args") if isinstance(t.get("args"), dict) else {}})
+    # 안전장치: 모델은 최근 대화의 지난 약속 부탁을 다시 실행하곤 한다. 이번 메시지가 부탁이 아니면 저장하지 않는다
+    guard, ask_back = None, False
+    if any(t["name"] == "create_reminder" for t in tools):
+        if not may_create_reminder(message, now, still_open, history):
+            guard = "이번 메시지에 약속을 부탁하는 말이 없어 약속을 저장하지 않았습니다."
+        elif not time_known(message, history, now):   # 모델이 시각을 지어낸다. 저장하지 않고 되묻는다
+            guard, ask_back = "언제 알려 줄지 말하지 않아 약속을 저장하지 않고 되묻습니다.", True
+    if guard:
+        tools = [t for t in tools if t["name"] != "create_reminder"]
     confidence = max(0.0, min(1.0, float(data.get("confidence", 0))))
-    result = ToolChoice(tools[:MAX_TOOLS], confidence, str(data.get("reason", "")), "model", prompt=prompt)
+    result = ToolChoice(tools[:MAX_TOOLS], confidence, str(data.get("reason", "")), "model", prompt=prompt,
+                        ab_label=ab_label)
+    if guard:
+        result.guards.append(guard)
+        if ask_back:
+            result.action = "clarify"
+            result.question = ("사용자가 나중에 알려 달라고 부탁했지만 시각을 말하지 않아 아직 저장하지 않았다. "
+                               "언제 알려 주면 되는지 날짜와 시각을 짧게 묻는다. 저장했다거나 알려 주겠다고 말하지 않는다.")
 
     # 안전장치: 지난 연도로 적힌 날짜는 올해로 고친다
     for t in result.tools:
@@ -183,10 +290,10 @@ def model_choose(message, history, now, location, llm, label=None):
     return result
 
 
-def choose(message, history, now, location, llm):
+def choose(message, history, now, location, llm, group=None, still_open=False):
     with tracing.observation("choose-tools", as_type="generation", model=llm.model,
                              input={"message": message, "location": location}) as step:
-        result = _choose(message, history, now, location, llm)
+        result = _choose(message, history, now, location, llm, group, still_open)
         step.update(output={"tools": result.tools, "confidence": result.confidence, "decided_by": result.decided_by,
                             "action": result.action, "reason": result.reason, "guards": result.guards},
                     metadata={"decided_by": result.decided_by, "confidence": result.confidence},
@@ -194,10 +301,10 @@ def choose(message, history, now, location, llm):
     return result
 
 
-def _choose(message, history, now, location, llm):
+def _choose(message, history, now, location, llm, group=None, still_open=False):
     if getattr(llm, "can_reason", False):
         try:
-            result = model_choose(message, history, now, location, llm)
+            result = model_choose(message, history, now, location, llm, group=group, still_open=still_open)
         except Exception as error:  # 모델 응답이 형식에 맞지 않으면 규칙으로 대신한다
             log("WARNING", "모델 도구 선택 실패, 키워드 규칙으로 대신함", error=type(error).__name__)
             result = rule_choose(message, now, location)
