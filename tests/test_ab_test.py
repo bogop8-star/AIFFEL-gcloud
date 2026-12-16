@@ -111,7 +111,7 @@ def run_turn(monkeypatch, uid, message="안녕", served=None):
     def fake_trace(*args, **kwargs):
         yield Turn()
 
-    def fake_choose(message, history, now, location, llm, group=None):
+    def fake_choose(message, history, now, location, llm, group=None, still_open=False):
         groups.append(group)
         return router.ToolChoice([], 0.9, "", "model", ab_label=served or router.AB_LABELS.get(group))
 
