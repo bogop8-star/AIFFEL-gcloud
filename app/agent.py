@@ -19,14 +19,14 @@ from datetime import timedelta
 from app import memory, tracing, when
 from app.logs import log
 from app.persona import DEFAULT_CHARACTER, build_persona
-from app.router import AB_LABELS, ab_group, choose
+from app.router import AB_LABELS, ab_group, choose, reminder_open
 from app.safety import CRISIS_REPLY, is_crisis
 from app.tools import TOOLS, Context, run_tool
 
 GREETING_GAP = timedelta(hours=6)  # 마지막 대화 뒤 이만큼 지나면 앱을 열 때 먼저 말을 건다
 
 
-def system_prompt(character, now, location, memories, summary, tool_lines=(), clarify=False):
+def system_prompt(character, now, location, memories, summary, tool_lines=(), clarify=False, question=""):
     parts = [build_persona(character),
              f"[지금] {when.label(now)} ({now.tzinfo}), 사용자 지역: {location}\n[달력]\n{when.calendar_hint(now)}"]
     block = memory.memory_block(memories, summary)
@@ -35,7 +35,7 @@ def system_prompt(character, now, location, memories, summary, tool_lines=(), cl
     if tool_lines:
         parts.append("[도구 결과]\n" + "\n".join(f"- {line}" for line in tool_lines))
     if clarify:
-        parts.append("[되묻기]\n사용자가 무엇을 원하는지 확실하지 않다. 짧게 되물어서 확인한다.")
+        parts.append("[되묻기]\n" + (question or "사용자가 무엇을 원하는지 확실하지 않다. 짧게 되물어서 확인한다."))
     return "\n\n".join(parts)
 
 
@@ -74,7 +74,7 @@ def _run_turn(message, uid, llm, store, show_panel, turn):
     group = ab_group(uid)
     if group:   # 도구 선택 전에 붙여 이 턴의 이후 단계를 모두 그룹으로 걸러 볼 수 있게 한다
         turn.annotate(metadata={"ab_variant": group})
-    choice = choose(message, history, now, settings["location"], llm, group)
+    choice = choose(message, history, now, settings["location"], llm, group, reminder_open(recent, now))
     if group and choice.ab_label != AB_LABELS[group]:   # 그룹의 지시문을 쓰지 못한 답. 비교할 때 뺀다
         turn.annotate(metadata={"ab_fallback": True})
     turn.annotate(tags=[t["name"] for t in choice.tools],
@@ -98,7 +98,7 @@ def _run_turn(message, uid, llm, store, show_panel, turn):
 
     # ④ 답 생성
     system = system_prompt(character, now, settings["location"], memories, summary,
-                           [r.summary for r in results], clarify=choice.action == "clarify")
+                           [r.summary for r in results], clarify=choice.action == "clarify", question=choice.question)
     if show_panel:
         yield {"type": "context", "memories": [m["text"] for m in memories],
                "summary": summary["text"] if summary else None, "recent_messages": len(history)}
@@ -113,6 +113,9 @@ def _run_turn(message, uid, llm, store, show_panel, turn):
         step.update(output=reply)
     meta = {"tools": [t["name"] for t in choice.tools], "confidence": choice.confidence,
             "action": choice.action, "guards": choice.guards}
+    created = [r.ok for r in results if r.name == "create_reminder"]
+    if created:   # 저장하지 못한 부탁이면 다음 메시지에서 이어받을 수 있게 남긴다
+        meta["reminder_saved"] = any(created)
     saved = store.add_message(uid, "assistant", reply, _with_trace(meta, turn))
 
     # ⑤ 기억 정리
