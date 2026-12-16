@@ -2,6 +2,8 @@
 
   python scripts/upload_prompts.py              # 버전 1: 지금 코드의 문장. production, staging 라벨
   python scripts/upload_prompts.py --v2         # 버전 2: 규칙 두 줄을 더한 문장. staging 라벨만 옮긴다
+  python scripts/upload_prompts.py --ab 1 2     # A/B 테스트 시작: 버전 1에 prod-a, 버전 2에 prod-b 라벨
+  python scripts/upload_prompts.py --ab-off     # A/B 테스트 끝: 두 라벨을 뗀다. production, staging 은 그대로 둔다
 
 - 버전 1은 router 프롬프트가 아직 없을 때만 만든다. 다시 실행해도 버전이 늘지 않는다.
 - 버전 2는 버전 1의 규칙 목록에서 confidence 줄 바로 앞에 두 규칙을 더한다. 다른 줄은 한 글자도 바꾸지 않는다.
@@ -18,7 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from app.config import load_dotenv  # noqa: E402
-from app.router import PROMPT_NAME, router_template  # noqa: E402
+from app.router import AB_LABELS, PROMPT_NAME, router_template  # noqa: E402
 
 V2_RULES = [
     "- get_holidays 는 '12월', '설날'처럼 기간을 말할 때만 from, to 를 채운다. "
@@ -46,6 +48,48 @@ def find_version(client, text):
     return None
 
 
+def all_versions(client):
+    meta = next(m for m in client.api.prompts.list(name=PROMPT_NAME).data if m.name == PROMPT_NAME)
+    return sorted(meta.versions)
+
+
+def show_labels(client):
+    """버전마다 지금 붙은 라벨을 서버에서 다시 읽어 보여 준다."""
+    found = {}
+    for version in all_versions(client):
+        found[version] = sorted(client.api.prompts.get(PROMPT_NAME, version=version).labels)
+        print(f"  버전 {version}: {', '.join(found[version]) or '라벨 없음'}")
+    return found
+
+
+def ab_labels(client):
+    """--ab A버전 B버전, --ab-off 처리. 성공하면 0."""
+    if "--ab" in sys.argv:
+        at = sys.argv.index("--ab")
+        try:
+            a, b = int(sys.argv[at + 1]), int(sys.argv[at + 2])
+        except (IndexError, ValueError):
+            print("버전 번호 두 개가 필요합니다. 예: --ab 1 2")
+            return 1
+        if a == b:
+            print("A와 B는 서로 다른 버전이어야 합니다.")
+            return 1
+        for version, group in ((a, "a"), (b, "b")):
+            client.api.prompt_version.update(PROMPT_NAME, version, new_labels=[AB_LABELS[group]])
+        found = show_labels(client)
+        done = AB_LABELS["a"] in found[a] and AB_LABELS["b"] in found[b]
+    else:
+        targets = set(AB_LABELS.values())
+        for version in all_versions(client):
+            attached = targets & set(client.api.prompts.get(PROMPT_NAME, version=version).labels)
+            if attached:
+                client.api.prompt_version.update(PROMPT_NAME, version, new_labels=[], remove_labels=sorted(attached))
+        found = show_labels(client)
+        done = not any(targets & set(labels) for labels in found.values())
+    print("A/B 라벨을 바꿨습니다." if done else "라벨이 바뀌지 않았습니다. Langfuse > Prompts 화면에서 확인하세요.")
+    return 0 if done else 1
+
+
 def main():
     load_dotenv(ROOT / ".env")
     if not (os.environ.get("LANGFUSE_PUBLIC_KEY") and os.environ.get("LANGFUSE_SECRET_KEY")):
@@ -54,6 +98,9 @@ def main():
     from langfuse import Langfuse
     client = Langfuse(public_key=os.environ["LANGFUSE_PUBLIC_KEY"], secret_key=os.environ["LANGFUSE_SECRET_KEY"],
                       base_url=os.environ.get("LANGFUSE_BASE_URL", "https://cloud.langfuse.com"))
+
+    if "--ab" in sys.argv or "--ab-off" in sys.argv:
+        return ab_labels(client)
 
     if "--v2" in sys.argv:
         text = router_v2()

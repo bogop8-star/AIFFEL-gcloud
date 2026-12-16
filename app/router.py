@@ -6,7 +6,12 @@ fake 모드처럼 모델을 쓰지 않을 때나 모델 응답을 읽지 못했�
 
 도구 선택 지시문은 Langfuse 프롬프트 관리의 "router" 프롬프트에서 가져온다(ENV=production 이면 production 라벨,
 그 밖에는 staging 라벨). 도구 목록은 {{tools}} 변수로 채운다. 가져오지 못하면 아래 router_template() 의 문장을 쓴다.
+
+A/B 테스트: 환경변수 AB_TEST=on 이면 사용자 ID로 그룹을 정해 prod-a 또는 prod-b 라벨의 지시문을 쓴다.
+그 라벨을 쓰지 못하면 production 라벨, 그것도 안 되면 코드 속 문장으로 답한다. off 거나 없으면 위와 같다.
+근거 문서: https://langfuse.com/docs/prompt-management/features/a-b-testing
 """
+import hashlib
 import os
 import re
 from dataclasses import dataclass, field
@@ -46,6 +51,32 @@ def router_prompt():
 def prompt_label():
     """운영은 production, 그 밖(staging, local)은 staging 라벨의 지시문을 쓴다."""
     return "production" if os.environ.get("ENV", "local").strip() == "production" else "staging"
+
+
+AB_LABELS = {"a": "prod-a", "b": "prod-b"}
+AB_THRESHOLD = 50   # 0~99 중 이 값보다 작으면 A. B를 10%로 시작하려면 90
+
+
+def ab_group(uid):
+    """AB_TEST=on 일 때 이 사용자의 그룹("a" 또는 "b"). 꺼져 있거나 사용자 ID가 없으면 None.
+    파이썬 hash()는 프로세스마다 값이 달라 재시작하면 그룹이 섞인다. 늘 같은 값이 나오는 SHA-256을 쓴다."""
+    if os.environ.get("AB_TEST", "off").strip().lower() != "on" or not uid:
+        return None
+    number = int(hashlib.sha256(f"{PROMPT_NAME}:{uid}".encode()).hexdigest(), 16) % 100
+    return "a" if number < AB_THRESHOLD else "b"
+
+
+def load_ab_prompt(group):
+    """(채운 지시문, Langfuse 프롬프트, 실제로 쓴 라벨). 그룹 라벨 → production 라벨 → 코드 속 문장 순서로 시도한다."""
+    for label in (AB_LABELS[group], "production"):
+        prompt = tracing.get_prompt(PROMPT_NAME, label, None)   # fallback 이 없으면 실패할 때 None
+        if prompt is None:
+            continue
+        try:
+            return prompt.compile(tools=tool_list()), prompt, label
+        except Exception as error:
+            log("WARNING", "router 프롬프트 채우기 실패", label=label, error=type(error).__name__)
+    return router_prompt(), None, None
 
 
 def load_router_prompt(label=None):
@@ -93,6 +124,7 @@ class ToolChoice:
     action: str = "answer"               # answer, clarify
     guards: list = field(default_factory=list)
     prompt: object = None                # 쓴 Langfuse 프롬프트(트레이스 연결용). 코드 속 문장이면 None
+    ab_label: str | None = None          # A/B 테스트에서 실제로 쓴 라벨. 그룹 라벨과 다르면 대체된 답이다
 
 
 # ── 키워드 규칙 ─────────────────────────────────────────────────────
@@ -148,18 +180,23 @@ def rule_choose(message, now, location):
 
 # ── 모델 ────────────────────────────────────────────────────────────
 
-def model_choose(message, history, now, location, llm, label=None):
+def model_choose(message, history, now, location, llm, label=None, group=None):
     recent = "\n".join(f"{m['role']}: {m['content']}" for m in history[-4:]) or "(없음)"
     user = (f"[지금] {now.isoformat()} ({when.WEEKDAYS[now.weekday()]}요일)\n[달력]\n{when.calendar_hint(now)}\n"
             f"[사용자 지역] {location}\n[최근 대화]\n{recent}\n\n[메시지]\n{message}")
-    system, prompt = load_router_prompt(label)
+    ab_label = None
+    if group:
+        system, prompt, ab_label = load_ab_prompt(group)
+    else:
+        system, prompt = load_router_prompt(label)
     data = llm.complete_json(system, user)
     tools = []
     for t in data.get("tools") or []:
         if isinstance(t, dict) and t.get("name") in TOOLS:
             tools.append({"name": t["name"], "args": t.get("args") if isinstance(t.get("args"), dict) else {}})
     confidence = max(0.0, min(1.0, float(data.get("confidence", 0))))
-    result = ToolChoice(tools[:MAX_TOOLS], confidence, str(data.get("reason", "")), "model", prompt=prompt)
+    result = ToolChoice(tools[:MAX_TOOLS], confidence, str(data.get("reason", "")), "model", prompt=prompt,
+                        ab_label=ab_label)
 
     # 안전장치: 지난 연도로 적힌 날짜는 올해로 고친다
     for t in result.tools:
@@ -183,10 +220,10 @@ def model_choose(message, history, now, location, llm, label=None):
     return result
 
 
-def choose(message, history, now, location, llm):
+def choose(message, history, now, location, llm, group=None):
     with tracing.observation("choose-tools", as_type="generation", model=llm.model,
                              input={"message": message, "location": location}) as step:
-        result = _choose(message, history, now, location, llm)
+        result = _choose(message, history, now, location, llm, group)
         step.update(output={"tools": result.tools, "confidence": result.confidence, "decided_by": result.decided_by,
                             "action": result.action, "reason": result.reason, "guards": result.guards},
                     metadata={"decided_by": result.decided_by, "confidence": result.confidence},
@@ -194,10 +231,10 @@ def choose(message, history, now, location, llm):
     return result
 
 
-def _choose(message, history, now, location, llm):
+def _choose(message, history, now, location, llm, group=None):
     if getattr(llm, "can_reason", False):
         try:
-            result = model_choose(message, history, now, location, llm)
+            result = model_choose(message, history, now, location, llm, group=group)
         except Exception as error:  # 모델 응답이 형식에 맞지 않으면 규칙으로 대신한다
             log("WARNING", "모델 도구 선택 실패, 키워드 규칙으로 대신함", error=type(error).__name__)
             result = rule_choose(message, now, location)
